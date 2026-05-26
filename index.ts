@@ -12,6 +12,7 @@ import {
 } from "npm:truecallerjs@2.2.0";
 
 const SENTRY_DSN = Deno.env.get("SENTRY_DSN");
+const TG_WEBHOOK_SECRET = Deno.env.get("TG_WEBHOOK_SECRET");
 
 if (SENTRY_DSN) {
   Sentry.init({ dsn: SENTRY_DSN, normalizeDepth: 32 });
@@ -30,8 +31,6 @@ type BotCommand =
   | "/info"
   | "/search";
 
-let tgChatId: number | undefined;
-
 /**
  * Receives webhook requests from Telegram.
  *
@@ -39,373 +38,427 @@ let tgChatId: number | undefined;
  * the same message until it receives one. Later messages will be queued and
  * replayed after the successful response is received.
  */
-Deno.serve(
-  {
-    // deno-lint-ignore no-explicit-any
-    onError(error: any): Response {
-      let message: string | undefined;
+Deno.serve(async (request: Request) => {
+  if (request.method !== "POST") return new Response(null, { status: 404 });
 
-      // https://github.com/sumithemmadi/truecallerjs/blob/a9259f85d828e0fbe16b6adf6f1142ae6d0d5aa5/src/login.ts#L60C22-L60C43
-      if (error.message === "Invalid phone number.") {
-        message = error.message;
-      } else if (error.isAxiosError) {
-        // AxiosResponse typedef:
-        // https://github.com/axios/axios/blob/e7b7253f876a5e55d5cc39ef37d15d6d72ec6a5b/index.d.ts#L396
-        const status: number | undefined = error.response.data.status ??
-          error.response.status ?? error.status;
+  if (TG_WEBHOOK_SECRET) {
+    const header = request.headers.get("x-telegram-bot-api-secret-token");
+    if (header !== TG_WEBHOOK_SECRET) {
+      return new Response(null, { status: 401 });
+    }
+  }
 
-        switch (status) {
-          case 400:
-            // During number search
-            message =
-              "Invalid phone number. \n\nMake sure number is in proper international format.";
-            break;
-          case 40003:
-            // During OTP request
-            message =
-              "Invalid phone number. \n\nCheck if you can login to Truecaller website/app first. If it still doesn't work, unfortunately, this bot will not work for you.";
-            break;
-          case 40101:
-            message =
-              // During token verification or when number is not associated with a Truecaller account
-              "Invalid token or login credentials. Check if you can login to Truecaller website/app first.";
-            break;
-          case 429: {
-            const timeoutSeconds: number = error.response.data.timeoutSeconds ??
-              0;
-            message =
-              `Too many requests.\n\nTruecaller gave you a timeout for ${timeoutSeconds} seconds. Next time try to limit to a few requests per minute.`;
-            break;
-          }
-          case 45101:
-            message =
-              "Unavailable for legal reasons. Try with a non-EU account.";
-            break;
-          case 500:
-          case 503:
-            message =
-              "Truecaller service is down. Please try again a bit later.";
-            break;
-        }
-      }
+  const { message, my_chat_member }: Update =
+    (await request.json().catch(console.error)) ?? {};
 
-      if (!message) {
-        message =
-          "Internal server error!\nIt's been reported and will be fixed if possible.";
-        reportErrorToSentry(error);
-      }
+  // "Delete & Block" command
+  if (my_chat_member?.new_chat_member.status === "kicked") {
+    const chatIdKey: [string, number] = ["users", my_chat_member.chat.id];
 
-      return sendTgMessage(message);
-    },
-  },
-  async (request: Request) => {
-    if (request.method !== "POST") return new Response(null, { status: 404 });
+    const kv: Deno.Kv = await Deno.openKv();
+    await kv.delete(chatIdKey);
 
-    const { message, my_chat_member }: Update =
-      (await request.json().catch(console.error)) ?? {};
+    reportEvent("/stop");
 
-    // "Delete & Block" command
-    if (my_chat_member?.new_chat_member.status === "kicked") {
-      const chatIdKey: [string, number] = ["users", my_chat_member.chat.id];
+    return new Response();
+  }
 
-      const kv: Deno.Kv = await Deno.openKv();
-      await kv.delete(chatIdKey);
+  if (!message?.text) return new Response();
 
-      reportEvent("/stop");
+  const chatId: number = message.chat.id;
 
+  try {
+    return await handleTextMessage(chatId, message.text);
+  } catch (error) {
+    return handleError(error, chatId);
+  }
+});
+
+async function handleTextMessage(
+  chatId: number,
+  text: string,
+): Promise<Response> {
+  sendTypingIndicator(chatId);
+
+  const kv: Deno.Kv = await Deno.openKv();
+
+  const chatIdKey: [string, number] = ["users", chatId];
+
+  type KvValue =
+    | { status: "awaiting_phone_no" }
+    | {
+      status: "awaiting_otp";
+      phoneNumber: string;
+      loginResponse: LoginResponse;
+    }
+    | { status: "awaiting_installation_id" }
+    | {
+      status: "awaiting_country_code";
+      installationId: string;
+    }
+    | {
+      status: "logged_in";
+      installationId: string;
+      countryCode: string;
+    }
+    | { status: "logged_out" };
+
+  const kvEntry = await kv.get<KvValue>(chatIdKey);
+  const kvValue: KvValue = kvEntry.value ?? { status: "logged_out" };
+
+  if ((text as BotCommand) === "/start") {
+    if (kvValue.status === "logged_out") reportEvent("/start");
+
+    return sendTgMessage(
+      chatId,
+      "You need to /login to Truecaller with your existing non-EU account to use the bot.\nOnly you will be using your own account to search the numbers.",
+    );
+  }
+
+  if ((text as BotCommand) === "/info") {
+    let status: string;
+    let installationId: string | undefined;
+
+    if (kvValue.status === "logged_in") {
+      status = "Logged in";
+      installationId = kvValue.installationId;
+    } else {
+      status = "Logged out";
+    }
+
+    status = `*Status:* ${status}`;
+
+    installationId = installationId
+      ? `\n[Installation ID:](https://github.com/sumithemmadi/truecallerjs#simple-example) \`${installationId}\``
+      : "";
+
+    const about =
+      "[Source Code](https://github.com/ni554n/truecallerjs_bot) *\\|* [anissan\\.com](https://anissan.com)";
+
+    return sendTgMessage(
+      chatId,
+      `${status}${installationId}\n\n${about}`,
+      true,
+    );
+  }
+
+  //#region Command: /login
+
+  if ((text as BotCommand) === "/login") {
+    if (kvValue.status === "logged_in") {
+      return sendTgMessage(
+        chatId,
+        "You are already logged in. /logout first and then try /login again.",
+      );
+    }
+
+    if (
+      !await setStateAtomic(kv, chatIdKey, kvEntry.versionstamp, {
+        status: "awaiting_phone_no",
+      } satisfies KvValue)
+    ) {
       return new Response();
     }
 
-    if (!message?.text) return new Response();
+    return sendTgMessage(
+      chatId,
+      "Enter your (non-EU) Truecaller account phone number in international (+19...) format:",
+    );
+  }
 
-    tgChatId = message.chat.id;
+  if (
+    kvValue.status === "awaiting_phone_no" &&
+    !text.startsWith("/")
+  ) {
+    const phoneNumber = text;
 
-    sendTypingIndicator();
-
-    const kv: Deno.Kv = await Deno.openKv();
-
-    const chatIdKey: [string, number] = ["users", tgChatId];
-
-    type KvValue =
-      | { status: "awaiting_phone_no" }
-      | {
-        status: "awaiting_otp";
-        phoneNumber: string;
-        loginResponse: LoginResponse;
-      }
-      | { status: "awaiting_installation_id" }
-      | {
-        status: "awaiting_country_code";
-        installationId: string;
-      }
-      | {
-        status: "logged_in";
-        installationId: string;
-        countryCode: string;
-      }
-      | { status: "logged_out" };
-
-    const kvValue: KvValue = (await kv.get<KvValue>(chatIdKey)).value ?? {
-      status: "logged_out",
-    };
-
-    if ((message.text as BotCommand) === "/start") {
-      if (kvValue.status === "logged_out") reportEvent("/start");
-
+    if (!phoneNumber?.startsWith("+")) {
       return sendTgMessage(
-        "You need to /login to Truecaller with your existing non-EU account to use the bot.\nOnly you will be using your own account to search the numbers.",
+        chatId,
+        "Phone number should be in international format like +91...",
       );
     }
 
-    if ((message.text as BotCommand) === "/info") {
-      let status: string;
-      let installationId: string | undefined;
+    const responseBody = await login(phoneNumber);
 
-      if (kvValue.status === "logged_in") {
-        status = "Logged in";
-        installationId = kvValue.installationId;
-      } else {
-        status = "Logged out";
-      }
-
-      status = `*Status:* ${status}`;
-
-      installationId = installationId
-        ? `\n[Installation ID:](https://github.com/sumithemmadi/truecallerjs#simple-example) \`${installationId}\``
-        : "";
-
-      const about =
-        "[Source Code](https://github.com/ni554n/truecallerjs_bot) *\\|* [anissan\\.com](https://anissan.com)";
-
-      return sendTgMessage(`${status}${installationId}\n\n${about}`, true);
-    }
-
-    //#region Command: /login
-
-    if ((message.text as BotCommand) === "/login") {
-      if (kvValue.status === "logged_in") {
-        return sendTgMessage(
-          "You are already logged in. /logout first and then try /login again.",
-        );
-      }
-
-      await kv.set(
-        chatIdKey,
-        {
-          status: "awaiting_phone_no",
-        } satisfies KvValue,
-      );
-
+    if (responseBody.status === 6 || responseBody.status === 5) {
       return sendTgMessage(
-        "Enter your (non-EU) Truecaller account phone number in international (+19...) format:",
+        chatId,
+        "You have exceeded the limit of verification attempts.\nPlease try again after some time (up to 24h).",
       );
     }
 
     if (
-      kvValue.status === "awaiting_phone_no" &&
-      !message.text.startsWith("/")
+      !(
+        responseBody.status === 1 ||
+        responseBody.status === 9 ||
+        responseBody.message === "Sent"
+      )
     ) {
-      const phoneNumber = message.text;
-
-      if (!phoneNumber?.startsWith("+")) {
-        return sendTgMessage(
-          "Phone number should be in international format like +91...",
-        );
-      }
-
-      const responseBody = await login(phoneNumber);
-
-      if (responseBody.status === 6 || responseBody.status === 5) {
-        return sendTgMessage(
-          "You have exceeded the limit of verification attempts.\nPlease try again after some time (up to 24h).",
-        );
-      }
-
-      if (
-        !(
-          responseBody.status === 1 ||
-          responseBody.status === 9 ||
-          responseBody.message === "Sent"
-        )
-      ) {
-        return sendTgMessage(responseBody.message);
-      }
-
-      await kv.set(
-        chatIdKey,
-        {
-          status: "awaiting_otp",
-          phoneNumber,
-          loginResponse: responseBody,
-        } satisfies KvValue,
-      );
-
-      return sendTgMessage("Enter the OTP from SMS or WhatsApp:");
+      return sendTgMessage(chatId, responseBody.message);
     }
 
-    if (kvValue.status === "awaiting_otp" && !message.text.startsWith("/")) {
-      const otp = message.text;
+    if (
+      !await setStateAtomic(kv, chatIdKey, kvEntry.versionstamp, {
+        status: "awaiting_otp",
+        phoneNumber,
+        loginResponse: responseBody,
+      } satisfies KvValue)
+    ) {
+      return new Response();
+    }
 
-      const otpResponse = (await verifyOtp(
-        kvValue.phoneNumber,
-        kvValue.loginResponse,
-        otp,
-      )) as Record<string, unknown>;
+    return sendTgMessage(chatId, "Enter the OTP from SMS or WhatsApp:");
+  }
 
-      if (otpResponse.suspended) {
-        return sendTgMessage(
-          "Your account has been suspended by Truecaller.\nTry to /login with another number.",
-        );
-      }
+  if (kvValue.status === "awaiting_otp" && !text.startsWith("/")) {
+    const otp = text;
 
-      if (otpResponse.status === 11) {
-        return sendTgMessage("Invalid OTP");
-      }
+    const otpResponse = (await verifyOtp(
+      kvValue.phoneNumber,
+      kvValue.loginResponse,
+      otp,
+    )) as Record<string, unknown>;
 
-      if (otpResponse.status === 7) {
-        return sendTgMessage("Retries limit exceeded");
-      }
-
-      if (!otpResponse.installationId) {
-        return sendTgMessage(
-          (otpResponse.message as string) || "Unknown error. Try again.",
-        );
-      }
-
-      await kv.set(
-        chatIdKey,
-        {
-          status: "logged_in",
-          installationId: otpResponse.installationId as string,
-          countryCode: kvValue.loginResponse.parsedCountryCode,
-        } satisfies KvValue,
-      );
-
-      reportEvent("/login");
-
+    if (otpResponse.suspended) {
       return sendTgMessage(
-        "Successfully logged in to Truecaller.\nYou can now search any number.",
+        chatId,
+        "Your account has been suspended by Truecaller.\nTry to /login with another number.",
       );
     }
 
-    //#endregion /login
+    if (otpResponse.status === 11) {
+      return sendTgMessage(chatId, "Invalid OTP");
+    }
 
-    //#region Command: /installation_id
+    if (otpResponse.status === 7) {
+      return sendTgMessage(chatId, "Retries limit exceeded");
+    }
 
-    if ((message.text as BotCommand) === "/installation_id") {
-      if (kvValue.status === "logged_in") {
-        return sendTgMessage(
-          "You are already logged in.\n/logout first and then try again.",
-        );
-      }
-
-      await kv.set(
-        chatIdKey,
-        {
-          status: "awaiting_installation_id",
-        } satisfies KvValue,
-      );
-
+    if (!otpResponse.installationId) {
       return sendTgMessage(
-        "_installation\\_id_ is the final auth token generated after a successful truecaller login\\.\n\nIf you know how to retrieve it from an already logged in device, you can directly set it here without going through the login process again\\.\n\nEnter the installation ID:",
+        chatId,
+        (otpResponse.message as string) || "Unknown error. Try again.",
+      );
+    }
+
+    if (
+      !await setStateAtomic(kv, chatIdKey, kvEntry.versionstamp, {
+        status: "logged_in",
+        installationId: otpResponse.installationId as string,
+        countryCode: kvValue.loginResponse.parsedCountryCode,
+      } satisfies KvValue)
+    ) {
+      return new Response();
+    }
+
+    reportEvent("/login");
+
+    return sendTgMessage(
+      chatId,
+      "Successfully logged in to Truecaller.\nYou can now search any number.",
+    );
+  }
+
+  //#endregion /login
+
+  //#region Command: /installation_id
+
+  if ((text as BotCommand) === "/installation_id") {
+    if (kvValue.status === "logged_in") {
+      return sendTgMessage(
+        chatId,
+        "You are already logged in.\n/logout first and then try again.",
+      );
+    }
+
+    if (
+      !await setStateAtomic(kv, chatIdKey, kvEntry.versionstamp, {
+        status: "awaiting_installation_id",
+      } satisfies KvValue)
+    ) {
+      return new Response();
+    }
+
+    return sendTgMessage(
+      chatId,
+      "_installation\\_id_ is the final auth token generated after a successful truecaller login\\.\n\nIf you know how to retrieve it from an already logged in device, you can directly set it here without going through the login process again\\.\n\nEnter the installation ID:",
+      true,
+    );
+  }
+
+  if (
+    kvValue.status === "awaiting_installation_id" &&
+    !text.startsWith("/")
+  ) {
+    const installationId = text;
+
+    if (
+      !await setStateAtomic(kv, chatIdKey, kvEntry.versionstamp, {
+        status: "awaiting_country_code",
+        installationId,
+      } satisfies KvValue)
+    ) {
+      return new Response();
+    }
+
+    reportEvent("/installation_id");
+
+    return sendTgMessage(
+      chatId,
+      "Enter your phone number's 2\\-letter [ISO country code](https://en.wikipedia.org/wiki/List_of_ISO_3166_country_codes):",
+      true,
+    );
+  }
+
+  if (
+    kvValue.status === "awaiting_country_code" &&
+    !text.startsWith("/")
+  ) {
+    const countryCode = text;
+    if (countryCode.length !== 2) {
+      return sendTgMessage(
+        chatId,
+        "Invalid country code. It should be a 2-letter ISO code like 'IN' for India, 'US' for the USA, etc.",
+      );
+    }
+
+    if (
+      !await setStateAtomic(kv, chatIdKey, kvEntry.versionstamp, {
+        status: "logged_in",
+        installationId: kvValue.installationId,
+        countryCode,
+      } satisfies KvValue)
+    ) {
+      return new Response();
+    }
+
+    return sendTgMessage(
+      chatId,
+      "Successfully logged in to Truecaller.\nYou can now search any number.",
+    );
+  }
+
+  //#endregion /installation_id
+
+  if ((text as BotCommand) === "/logout") {
+    await kv.delete(chatIdKey);
+
+    reportEvent("/logout");
+
+    return sendTgMessage(chatId, "You've been logged out");
+  }
+
+  if (kvValue.status !== "logged_in") {
+    return sendTgMessage(
+      chatId,
+      "Please /login first before searching for a number",
+    );
+  }
+
+  const searchData = {
+    number: text,
+    countryCode: kvValue.countryCode,
+    // deno-lint-ignore no-control-regex
+    installationId: kvValue.installationId.replace(/[\x00-\x1F\x7F]/g, "")
+      .trim(),
+  };
+
+  const searchResult = await search(searchData);
+
+  // TruecallerJS wraps the Axios error instead of throwing it:
+  // https://github.com/sumithemmadi/truecallerjs/blob/4a89a9ed71429900f60653291de4c64cc8fd50ab/src/search.ts#L204
+  if (searchResult.json() instanceof Error) {
+    // deno-lint-ignore no-explicit-any
+    const error = searchResult.json() as any;
+    const { status = "", message: apiMessage = "" } = error.response?.data ??
+      {};
+
+    if (status === 40101 || status === 42601) {
+      return sendTgMessage(
+        chatId,
+        `Truecaller responded with an account error: \`${apiMessage}\`\\.\n\nMake sure your account is still valid by login into the official app\\.\n\nTry to /login here again after checking\\.`,
         true,
       );
     }
 
-    if (
-      kvValue.status === "awaiting_installation_id" &&
-      !message.text.startsWith("/")
-    ) {
-      const installationId = message.text;
+    throw searchResult.json();
+  }
 
-      await kv.set(
-        chatIdKey,
-        {
-          status: "awaiting_country_code",
-          installationId,
-        } satisfies KvValue,
-      );
+  reportEvent("/search");
 
-      reportEvent("/installation_id");
+  return sendTgMessage(chatId, searchResult.getName());
+}
 
-      return sendTgMessage(
-        "Enter your phone number's 2\\-letter [ISO country code](https://en.wikipedia.org/wiki/List_of_ISO_3166_country_codes):",
-        true,
-      );
-    }
+async function setStateAtomic<T>(
+  kv: Deno.Kv,
+  key: Deno.KvKey,
+  versionstamp: string | null,
+  newValue: T,
+): Promise<boolean> {
+  const result = await kv.atomic()
+    .check({ key, versionstamp })
+    .set(key, newValue)
+    .commit();
+  return result.ok;
+}
 
-    if (
-      kvValue.status === "awaiting_country_code" &&
-      !message.text.startsWith("/")
-    ) {
-      const countryCode = message.text;
-      if (countryCode.length !== 2) {
-        return sendTgMessage(
-          "Invalid country code. It should be a 2-letter ISO code like 'IN' for India, 'US' for the USA, etc.",
-        );
+// deno-lint-ignore no-explicit-any
+function handleError(error: any, chatId: number): Response {
+  let message: string | undefined;
+
+  // https://github.com/sumithemmadi/truecallerjs/blob/a9259f85d828e0fbe16b6adf6f1142ae6d0d5aa5/src/login.ts#L60C22-L60C43
+  if (error.message === "Invalid phone number.") {
+    message = error.message;
+  } else if (error.isAxiosError) {
+    // AxiosResponse typedef:
+    // https://github.com/axios/axios/blob/e7b7253f876a5e55d5cc39ef37d15d6d72ec6a5b/index.d.ts#L396
+    const status: number | undefined = error.response.data.status ??
+      error.response.status ?? error.status;
+
+    switch (status) {
+      case 400:
+        // During number search
+        message =
+          "Invalid phone number. \n\nMake sure number is in proper international format.";
+        break;
+      case 40003:
+        // During OTP request
+        message =
+          "Invalid phone number. \n\nCheck if you can login to Truecaller website/app first. If it still doesn't work, unfortunately, this bot will not work for you.";
+        break;
+      case 40101:
+        message =
+          // During token verification or when number is not associated with a Truecaller account
+          "Invalid token or login credentials. Check if you can login to Truecaller website/app first.";
+        break;
+      case 429: {
+        const timeoutSeconds: number = error.response.data.timeoutSeconds ??
+          0;
+        message =
+          `Too many requests.\n\nTruecaller gave you a timeout for ${timeoutSeconds} seconds. Next time try to limit to a few requests per minute.`;
+        break;
       }
-
-      await kv.set(
-        chatIdKey,
-        {
-          status: "logged_in",
-          installationId: kvValue.installationId,
-          countryCode,
-        } satisfies KvValue,
-      );
-
-      return sendTgMessage(
-        "Successfully logged in to Truecaller.\nYou can now search any number.",
-      );
+      case 45101:
+        message =
+          "Unavailable for legal reasons. Try with a non-EU account.";
+        break;
+      case 500:
+      case 503:
+        message =
+          "Truecaller service is down. Please try again a bit later.";
+        break;
     }
+  }
 
-    //#endregion /installation_id
+  if (!message) {
+    message =
+      "Internal server error!\nIt's been reported and will be fixed if possible.";
+    reportErrorToSentry(error, chatId);
+  }
 
-    if ((message.text as BotCommand) === "/logout") {
-      await kv.delete(chatIdKey);
-
-      reportEvent("/logout");
-
-      return sendTgMessage("You've been logged out");
-    }
-
-    if (kvValue.status !== "logged_in") {
-      return sendTgMessage("Please /login first before searching for a number");
-    }
-
-    const searchData = {
-      number: message.text,
-      countryCode: kvValue.countryCode,
-      // deno-lint-ignore no-control-regex
-      installationId: kvValue.installationId.replace(/[\x00-\x1F\x7F]/g, "")
-        .trim(),
-    };
-
-    const searchResult = await search(searchData);
-
-    // TruecallerJS wraps the Axios error instead of throwing it:
-    // https://github.com/sumithemmadi/truecallerjs/blob/4a89a9ed71429900f60653291de4c64cc8fd50ab/src/search.ts#L204
-    if (searchResult.json() instanceof Error) {
-      // deno-lint-ignore no-explicit-any
-      const error = searchResult.json() as any;
-      const { status = "", message: apiMessage = "" } = error.response?.data ??
-        {};
-
-      if (status === 40101 || status === 42601) {
-        return sendTgMessage(
-          `Truecaller responded with an account error: \`${apiMessage}\`\\.\n\nMake sure your account is still valid by login into the official app\\.\n\nTry to /login here again after checking\\.`,
-          true,
-        );
-      }
-
-      throw searchResult.json();
-    }
-
-    reportEvent("/search");
-
-    return sendTgMessage(searchResult.getName());
-  },
-);
+  return sendTgMessage(chatId, message);
+}
 
 /**
  * Sends a message to a telegram bot.
@@ -413,12 +466,16 @@ Deno.serve(
  * Don't forget to escape the text if MarkdownV2 formatting is enabled.
  * Escaping Rules: https://core.telegram.org/bots/api#markdownv2-style
  */
-function sendTgMessage(text: string, markdownFormatted = false) {
+function sendTgMessage(
+  chatId: number,
+  text: string,
+  markdownFormatted = false,
+) {
   return new Response(
     JSON.stringify(
       {
         method: "sendMessage",
-        chat_id: tgChatId!,
+        chat_id: chatId,
         parse_mode: markdownFormatted ? "MarkdownV2" : undefined,
         link_preview_options: { is_disabled: true },
         text,
@@ -432,7 +489,7 @@ function sendTgMessage(text: string, markdownFormatted = false) {
   );
 }
 
-function sendTypingIndicator(): void {
+function sendTypingIndicator(chatId: number): void {
   fetch(
     `https://api.telegram.org/bot${
       Deno.env.get(
@@ -445,7 +502,7 @@ function sendTypingIndicator(): void {
         "Content-Type": "application/json",
       },
       body: JSON.stringify({
-        chat_id: tgChatId,
+        chat_id: chatId,
         action: "typing",
       }),
     },
@@ -454,7 +511,7 @@ function sendTypingIndicator(): void {
 
 /** Optional error reporting to Sentry.io. */
 // deno-lint-ignore no-explicit-any
-function reportErrorToSentry(error: any): void {
+function reportErrorToSentry(error: any, chatId?: number): void {
   if (!SENTRY_DSN) {
     console.warn(
       "Optional env var 'SENTRY_DSN' is not set. Skipping error reporting.",
@@ -464,7 +521,7 @@ function reportErrorToSentry(error: any): void {
   }
 
   Sentry.captureException(error, {
-    user: { id: tgChatId },
+    user: { id: chatId },
     contexts: {
       "error_json": error.name === "AxiosError"
         ? error.toJSON()
